@@ -6,4 +6,4 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-start "" pyw.exe "%~dp0outline.py"
+start "" pyw.exe "%~dp0outline.py" %*

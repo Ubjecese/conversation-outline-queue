@@ -1,4 +1,5 @@
 """A local Windows companion pane for accessibility headings."""
+import argparse
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ from outline_model import (
     ANSWER_LABELS, QUESTION_LABELS, ConversationOutline, Heading, Message,
     is_section, normalized_label, scroll_percent,
 )
+
+APP_VERSION = "0.1.0"
 
 # Windows UI Automation identifiers, defined in UIAutomationClient.h.
 HEADING_LEVEL_PROPERTY = 30173
@@ -40,6 +43,12 @@ IS_ENABLED_PROPERTY = 30010
 IS_OFFSCREEN_PROPERTY = 30022
 INVOKED_EVENT = 20009
 BUTTON_CONTROL = 50000
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+PM_REMOVE = 0x0001
+QUEUE_HOTKEY_ID = 1
 
 
 MESSAGE_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
@@ -705,6 +714,24 @@ def read_windows(windows, requests, results, stopped):
     unwatch_stop()
 
 
+def watch_queue_hotkey(results, stopped):
+    """Keep the native hotkey on its own Windows message queue."""
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    modifiers = MOD_ALT | MOD_SHIFT | MOD_NOREPEAT
+    if not user32.RegisterHotKey(None, QUEUE_HOTKEY_ID, modifiers, ord("Q")):
+        results.put(("queue_hotkey_unavailable", None))
+        return
+    message = wintypes.MSG()
+    try:
+        while not stopped.is_set():
+            if user32.PeekMessageW(ctypes.byref(message), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+                if message.wParam == QUEUE_HOTKEY_ID:
+                    results.put(("queue_hotkey", None))
+            stopped.wait(0.05)
+    finally:
+        user32.UnregisterHotKey(None, QUEUE_HOTKEY_ID)
+
+
 def status_icon(root, scale, color, cross=False):
     size = max(1, round(10 * scale))
     image = tk.PhotoImage(master=root, width=size, height=size)
@@ -804,7 +831,7 @@ class QuestionBadge:
 
 
 class Outline:
-    def __init__(self, root, windows):
+    def __init__(self, root, windows, preview_queue_path=None):
         self.root = root
         self.windows = windows
         self.requests, self.results = Queue(), Queue()
@@ -814,28 +841,59 @@ class Outline:
         self.jumping = False
         self.image_selection = ()
 
-        root.title("ChatGPT Desktop Outline")
+        root.title("ChatGPT Desktop Outline" if preview_queue_path is None
+                   else "ChatGPT Desktop Outline + Question Queue Preview")
         scale = root.winfo_fpixels("1i") / 96
-        root.geometry(f"{round(380 * scale)}x{round(620 * scale)}")
-        root.minsize(round(310 * scale), round(300 * scale))
+        preview = preview_queue_path is not None
+        width, height = (820, 665) if preview else (380, 620)
+        self.outline_min_size = round(310 * scale), round(300 * scale)
+        self.preview_min_size = round(740 * scale), round(470 * scale)
+        root.geometry(f"{round(width * scale)}x{round(height * scale)}")
+        root.minsize(*(self.preview_min_size if preview else self.outline_min_size))
         for name in ("TkDefaultFont", "TkTextFont"):
             font.nametofont(name).configure(family="Segoe UI", size=10)
         style = ttk.Style(root)
         style.configure("Treeview", font="TkDefaultFont", rowheight=round(25 * scale))
         root.protocol("WM_DELETE_WINDOW", self.close)
-        root.columnconfigure(0, weight=1)
-        root.rowconfigure(1, weight=1)
+        pane = root
+        if preview:
+            from queue_panel import QueuePanel
 
-        toolbar = ttk.Frame(root, padding=(10, 10, 10, 6))
+            self.queue_visible = True
+            self.queue_width = round(width * scale)
+            self.queue_sash = round(395 * scale)
+            self.preview_outline_min_width = round(350 * scale)
+            self.queue_min_width = round(330 * scale)
+            self.queue_split = split = tk.PanedWindow(
+                root, orient="horizontal", sashwidth=round(7 * scale), sashrelief="raised",
+                borderwidth=0,
+            )
+            split.pack(fill="both", expand=True)
+            pane = ttk.Frame(split)
+            split.add(pane, minsize=self.preview_outline_min_width, width=self.queue_sash, stretch="always")
+            try:
+                self.queue_panel = QueuePanel(split, preview_queue_path, self.show_queue)
+            except (OSError, ValueError) as error:
+                self.queue_panel = ttk.Frame(split, padding=12)
+                ttk.Label(self.queue_panel, text=str(error), wraplength=round(310 * scale)).pack(anchor="w")
+            split.add(self.queue_panel, minsize=self.queue_min_width, stretch="always")
+            root.after_idle(self.restore_queue_sash)
+        pane.columnconfigure(0, weight=1)
+        pane.rowconfigure(1, weight=1)
+
+        toolbar = ttk.Frame(pane, padding=(10, 10, 10, 6))
         toolbar.grid(row=0, column=0, sticky="ew")
         self.attach_button = ttk.Button(toolbar, text="Attach to window", command=self.attach)
         self.attach_button.pack(side="left")
+        if preview:
+            self.queue_toggle = ttk.Button(toolbar, text="Hide queue", command=self.toggle_queue)
+            self.queue_toggle.pack(side="left", padx=(5, 0))
         self.pin = tk.BooleanVar(value=True)
         ttk.Checkbutton(toolbar, text="Always on top", variable=self.pin,
                         command=lambda: root.attributes("-topmost", self.pin.get())).pack(side="right")
         root.attributes("-topmost", True)
 
-        content = ttk.Frame(root, padding=(10, 0, 10, 0))
+        content = ttk.Frame(pane, padding=(10, 0, 10, 0))
         content.grid(row=1, column=0, sticky="nsew")
         self.tree = ttk.Treeview(content, show="tree", selectmode="browse")
         self.tree.column("#0", minwidth=round(270 * scale), stretch=True)
@@ -857,9 +915,12 @@ class Outline:
         self.tree.bind("<Double-1>", self.double_click)
         self.tree.bind("<ButtonRelease-1>", self.activate_cached)
         self.tree.bind("<Return>", lambda _: self.jump_selected())
+        if preview and isinstance(self.queue_panel, QueuePanel):
+            self.tree.bind("<Control-Shift-Return>", self.queue_panel.copy_prompt)
+            Thread(target=watch_queue_hotkey, args=(self.results, self.stopped), daemon=True).start()
         self.tree.bind("<<TreeviewSelect>>", self.update_badge_selection)
 
-        footer = ttk.Frame(root, padding=(10, 8, 10, 10))
+        footer = ttk.Frame(pane, padding=(10, 8, 10, 10))
         footer.grid(row=2, column=0, sticky="ew")
         actions = ttk.Frame(footer)
         actions.pack(fill="x")
@@ -872,7 +933,42 @@ class Outline:
 
         Thread(target=read_windows, args=(windows, self.requests, self.results, self.stopped),
                daemon=True).start()
-        root.after(50, self.poll)
+        self.poll_timer = root.after(50, self.poll)
+
+    def restore_queue_sash(self):
+        if self.queue_visible:
+            self.queue_split.update_idletasks()
+            self.queue_split.sash_place(0, self.queue_sash, 0)
+
+    def show_queue(self):
+        if self.queue_visible:
+            return
+        self.queue_split.add(self.queue_panel, minsize=self.queue_min_width, stretch="always")
+        self.queue_visible = True
+        self.queue_toggle.configure(text="Hide queue")
+        self.root.minsize(*self.preview_min_size)
+        if self.root.state() == "normal":
+            self.root.geometry(f"{self.queue_width}x{max(self.root.winfo_height(), self.preview_min_size[1])}")
+        self.root.after_idle(self.restore_queue_sash)
+
+    def toggle_queue(self):
+        if not self.queue_visible:
+            self.show_queue()
+            return
+        focus = self.root.focus_get()
+        while focus is not None and focus is not self.queue_panel:
+            focus = focus.master
+        if focus is self.queue_panel:
+            self.queue_toggle.focus_set()
+        self.queue_sash = self.queue_split.sash_coord(0)[0]
+        if self.root.state() == "normal":
+            self.queue_width = self.root.winfo_width()
+        self.queue_split.forget(self.queue_panel)
+        self.queue_visible = False
+        self.queue_toggle.configure(text="Show queue")
+        self.root.minsize(self.preview_outline_min_width, self.outline_min_size[1])
+        if self.root.state() == "normal":
+            self.root.geometry(f"{self.queue_sash}x{self.root.winfo_height()}")
 
     def attach(self):
         if self.jumping:
@@ -993,6 +1089,7 @@ class Outline:
         self.requests.put(("jump", selection[0]))
 
     def poll(self):
+        self.poll_timer = None
         while True:
             try:
                 event, data = self.results.get_nowait()
@@ -1005,13 +1102,23 @@ class Outline:
             if event == "jump":
                 self.jumping = False
                 self.feedback.set(data)
+            if event == "queue_hotkey":
+                if self.root.state() == "iconic":
+                    self.root.deiconify()
+                self.root.lift()
+                self.root.focus_force()
+                self.queue_panel.focus_capture()
+            if event == "queue_hotkey_unavailable":
+                self.queue_panel.feedback.set("Alt+Shift+Q is available while this window has focus.")
             if event == "outline" and not self.attaching:
                 rows, status = data
                 self.render(rows)
                 self.status.set(status)
-        self.root.after(50, self.poll)
+        self.poll_timer = self.root.after(50, self.poll)
 
     def close(self):
+        if self.poll_timer is not None:
+            self.root.after_cancel(self.poll_timer)
         self.stopped.set()
         self.requests.put(("stop", None))
         self.root.destroy()
@@ -1020,9 +1127,23 @@ class Outline:
 def main():
     if sys.platform != "win32":
         raise SystemExit("Run this tool in Windows, outside WSL.")
+    parser = argparse.ArgumentParser(description="ChatGPT Desktop Outline")
+    parser.add_argument("--version", action="version", version=APP_VERSION)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--queue-preview", dest="queue_preview", action="store_true",
+                      help="show the Question Queue beside the outline")
+    mode.add_argument("--outline-only", dest="queue_preview", action="store_false",
+                      help="open the outline by itself")
+    parser.set_defaults(queue_preview=getattr(sys, "frozen", False))
+    options = parser.parse_args()
+    preview_queue_path = None
+    if options.queue_preview:
+        from question_queue import queue_path
+
+        preview_queue_path = queue_path()
     enable_high_dpi()
     root = tk.Tk()
-    Outline(root, Windows())
+    Outline(root, Windows(), preview_queue_path)
     root.mainloop()
 
 
