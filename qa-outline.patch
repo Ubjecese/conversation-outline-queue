@@ -1,0 +1,865 @@
+From c8d328826e823b3ced6a4bf704aaa609e534e6f7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 1 Dec 2026 21:18:47 +0800
+Subject: [PATCH] Refine outline text and add a Windows launcher
+
+---
+ Launch Outline.cmd |   9 ++
+ README.md          |  25 ++--
+ outline.py         | 290 +++++++++++++++++++++++++++++++++++++++++----
+ outline_model.py   | 210 ++++++++++++++++++++++++++------
+ 4 files changed, 458 insertions(+), 76 deletions(-)
+ create mode 100644 Launch Outline.cmd
+
+diff --git a/Launch Outline.cmd b/Launch Outline.cmd
+new file mode 100644
+index 0000000..0c42f30
+--- /dev/null
++++ b/Launch Outline.cmd	
+@@ -0,0 +1,9 @@
++@echo off
++where /q pyw.exe
++if errorlevel 1 (
++    echo Python's windowed launcher, pyw.exe, was not found.
++    echo See README.md for Windows setup.
++    pause
++    exit /b 1
++)
++start "" pyw.exe "%~dp0outline.py"
+diff --git a/README.md b/README.md
+index 4a1e78e..2a519f7 100644
+--- a/README.md
++++ b/README.md
+@@ -5,24 +5,19 @@ A floating Windows pane for navigating ChatGPT Desktop conversations. Each quest
+ ## Run on Windows
+ 
+ 1. Extract all files into one folder. Use Windows Python 3.10 or later with Tcl/Tk.
+-2. Open PowerShell in the extracted folder and run:
+-
+-   ```powershell
+-   py -m pip install comtypes
+-   py .\outline.py
+-   ```
+-
+-   If you already installed `comtypes` for the previous version, run only the second command.
+-
+-3. Open a conversation in ChatGPT Desktop. Click **Attach to window**, then click ChatGPT within three seconds. Move the pane beside it.
+-4. Double-click a question or heading, or select it and press Enter, to place it near the top of the conversation. Click a dimmed question once to return to its saved position and reopen the answer's outline when it loads.
++2. If `comtypes` is missing, install it once from PowerShell with `py -m pip install comtypes`.
++3. Double-click **Launch Outline.cmd** in File Explorer. The launcher uses Windows Python’s `pyw.exe`, so the outline runs without keeping a console open. You can also create a desktop shortcut to the launcher.
++4. Open a conversation in ChatGPT Desktop. Click **Attach to window**, then click ChatGPT within three seconds. Move the pane beside it.
++5. Double-click a question or heading, or select it and press Enter, to place it near the top of the conversation. Click a dimmed question once to return to its saved position and reopen the answer's outline when it loads.
+ 
+ ## Check the Q&A outline
+ 
+ - Scroll through two answers that have similarly named headings. Each answer's headings should stay under its own question, and the block in view should expand.
+-- Scroll far enough away for ChatGPT to unload an answer. Its block should dim and fold. Click the dimmed question and check that its existing block reopens when ChatGPT loads the answer.
+-- Each block gets a stable identifier such as **Q3** when the pane first discovers it. The identifier stays fixed as you scroll and the pane adds the question preview when it can read the text. Starting a scan midway through a chat can produce numbers out of transcript order. Numbering restarts when the outline is cleared or the conversation changes.
+-- **Stopped** appears when the app exposes a stop notice for the reply. Any headings already seen stay under that question. **No answer seen** means the pane has yet to detect a reply for the question. The pane cannot tell whether a reply was stopped if the app omits the notice.
++- Scroll far enough away for ChatGPT to unload both a question and its answer. The block should dim and fold. If the question is still available, its row stays legible while unloaded headings dim. Click a dimmed question to return to its saved position.
++- Blocks are numbered in the order of the questions found so far. Finding earlier questions can change the displayed numbers. An answer whose question has not been identified stays out of the outline until it can be matched.
++- Every question can expand. If the pane has found no headings, the expanded row explains what has been detected.
++- A blue marker and **Generating…** identify the latest question while ChatGPT exposes its Stop control. Partial headings appear as they’re detected. The outline waits about 650 ms between idle scans and 200 ms during generation, plus the time Windows takes to read the conversation.
++- **Stopped** appears on the question when the pane sees the reply's stop notice or detects the Stop button being pressed while attached to that conversation. To check a quick interruption, send a question and press Stop before the next outline refresh. The question should show **Stopped** even if no headings appeared. Partial headings stay under the question. A red × and **No answer seen** mark questions for which the pane has yet to detect a reply. An amber square marks **Stopped**. Older interruptions require a stop notice from the app.
+ - Jumping depends on the scroll actions and positions ChatGPT exposes to Windows. If the saved position has shifted or is unavailable, scroll nearby or use **Ctrl+F**.
+ - The cache clears on reattach or when the app reports a different conversation identity. Use **Clear outline** after editing or regenerating a reply if you want to rescan from scratch.
+ 
+@@ -30,4 +25,4 @@ The pane makes no network calls and saves no chat content to disk. The Q&A cache
+ 
+ ## Apply the change to an existing Git checkout
+ 
+-Extract `qa-outline.patch` to a separate folder. From a clean checkout with the question label update applied, run `git am --3way /path/to/qa-outline.patch` to add the stopped-reply change as a commit.
++Extract `qa-outline.patch` to a separate folder. From a clean checkout with the previous stopped-reply update applied, run `git am --3way /path/to/qa-outline.patch`.
+diff --git a/outline.py b/outline.py
+index ca96016..e2ef829 100644
+--- a/outline.py
++++ b/outline.py
+@@ -4,12 +4,14 @@ from ctypes import wintypes
+ from dataclasses import dataclass
+ import os
+ import re
++import struct
+ from queue import Empty, Queue
+ import sys
+ from threading import Event, Thread
+ import time
+ import tkinter as tk
+ from tkinter import font, messagebox, ttk
++import zlib
+ 
+ from outline_model import (
+     ANSWER_LABELS, QUESTION_LABELS, ConversationOutline, Heading, Message,
+@@ -30,7 +32,14 @@ TAB_ITEM_CONTROL = 50019
+ IS_SELECTED_PROPERTY = 30079
+ TEXT_CHILD_PATTERN = 10029
+ DESCENDANTS = 4
+-REFRESH_SECONDS = 2
++IDLE_REFRESH_SECONDS = 0.65
++GENERATING_REFRESH_SECONDS = 0.2
++PAUSED_REFRESH_SECONDS = 2
++IGNORE_CASE = 1
++IS_ENABLED_PROPERTY = 30010
++IS_OFFSCREEN_PROPERTY = 30022
++INVOKED_EVENT = 20009
++BUTTON_CONTROL = 50000
+ 
+ 
+ MESSAGE_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+@@ -48,9 +57,15 @@ SPEAKER_PREFIX = re.compile(r"^([^:：]+)[:：]\s*(.*)$")
+ STOPPED_NOTICES = (
+     "Response stopped", "Response stopped.", "Generation stopped", "Generation stopped.",
+     "You stopped this response", "You stopped this response.",
++    "Response interrupted", "Response interrupted.",
++    "Generation interrupted", "Generation interrupted.",
+     "已停止生成", "已停止回复", "已停止回覆",
+ )
+ STOPPED_LABELS = {name.casefold().rstrip(".。") for name in STOPPED_NOTICES}
++STOP_BUTTON_LABELS = {
++    "stop generating", "stop generation", "stop response", "stop streaming",
++    "停止生成", "停止回复", "停止回覆",
++}
+ 
+ 
+ def speaker(name):
+@@ -159,6 +174,19 @@ class HeadingReader:
+             self.condition = self.automation.CreateOrCondition(
+                 self.condition, condition(NAME_PROPERTY, label)
+             )
++        stop_labels = iter(sorted(STOP_BUTTON_LABELS))
++        stop_name = self.automation.CreatePropertyConditionEx
++        names = stop_name(NAME_PROPERTY, next(stop_labels), IGNORE_CASE)
++        for label in stop_labels:
++            names = self.automation.CreateOrCondition(
++                names, stop_name(NAME_PROPERTY, label, IGNORE_CASE)
++            )
++        self.generating_condition = names
++        for property_id, value in ((CONTROL_TYPE_PROPERTY, BUTTON_CONTROL),
++                                   (IS_ENABLED_PROPERTY, True), (IS_OFFSCREEN_PROPERTY, False)):
++            self.generating_condition = self.automation.CreateAndCondition(
++                self.generating_condition, condition(property_id, value)
++            )
+         self.document_condition = condition(CONTROL_TYPE_PROPERTY, DOCUMENT_CONTROL)
+         self.transcript_condition = condition(NAME_PROPERTY, CONVERSATION_LABELS[0])
+         for label in CONVERSATION_LABELS[1:]:
+@@ -183,6 +211,32 @@ class HeadingReader:
+             tab = selected.CurrentAutomationId or selected.CurrentName or ""
+         return (url or title, tab, root.CurrentName or "")
+ 
++    def watch_stop_button(self, hwnd, com_object, callback):
++        api = self.api
++        com_error = self.com_error
++
++        class StopHandler(com_object):
++            _com_interfaces_ = [api.IUIAutomationEventHandler]
++
++            def HandleAutomationEvent(self, sender, event_id):
++                try:
++                    name = normalized_label(sender.CachedName or "")
++                    if sender.CachedControlType == BUTTON_CONTROL and name in STOP_BUTTON_LABELS:
++                        callback()
++                except (com_error, OSError):
++                    pass
++                return 0
++
++        root = self.automation.ElementFromHandle(hwnd)
++        request = self.automation.CreateCacheRequest()
++        request.AddProperty(NAME_PROPERTY)
++        request.AddProperty(CONTROL_TYPE_PROPERTY)
++        handler = StopHandler()
++        self.automation.AddAutomationEventHandler(
++            INVOKED_EVENT, root, DESCENDANTS, request, handler
++        )
++        return root, handler
++
+     def ancestors(self, element, root_id, memo):
+         parent = self.automation.RawViewWalker.GetParentElement(element)
+         chain = []
+@@ -283,6 +337,7 @@ class HeadingReader:
+     def headings(self, hwnd):
+         root = self.automation.ElementFromHandle(hwnd)
+         identity = self.identity(root)
++        generating = bool(root.FindFirst(DESCENDANTS, self.generating_condition))
+         root_id = tuple(root.GetRuntimeId() or ())
+         transcript = root.FindFirst(DESCENDANTS, self.transcript_condition)
+         source = root
+@@ -417,7 +472,8 @@ class HeadingReader:
+                 # Chromium can unload a node between collection and measurement.
+                 continue
+ 
+-        return identity, messages, elements, viewport, measured[3] if measured else None
++        percent = measured[3] if measured else None
++        return identity, messages, elements, viewport, percent, generating
+ 
+     @staticmethod
+     def position(key, level, name, identifier, element, measured):
+@@ -506,16 +562,28 @@ def read_windows(windows, requests, results, stopped):
+ 
+     cache = ConversationOutline()
+     target = viewport = previous = None
++    stop_subscription = None
++    stop_token = None
+     next_scan = 0
+     capture_errors = (comtypes.COMError, OSError, TypeError, ValueError)
+ 
++    def unwatch_stop():
++        nonlocal stop_subscription, stop_token
++        if stop_subscription:
++            root, handler = stop_subscription
++            try:
++                reader.automation.RemoveAutomationEventHandler(INVOKED_EVENT, root, handler)
++            except capture_errors:
++                pass
++        stop_subscription = stop_token = None
++
+     def scan(hwnd):
+         nonlocal viewport
+-        identity, messages, elements, current_view, percent = reader.headings(hwnd)
++        identity, messages, elements, current_view, percent, generating = reader.headings(hwnd)
+         if cache.identity != identity:
+             viewport = None
+         viewport = current_view or viewport
+-        cache.update(identity, messages, percent)
++        cache.update(identity, messages, percent, generating=generating)
+         return elements
+ 
+     def jump(hwnd, key, elements):
+@@ -535,6 +603,8 @@ def read_windows(windows, requests, results, stopped):
+         block = cache.blocks[block_key]
+         if not separator and target and aligned and block.answer is None:
+             cache.active = block_key
++            if block_key == cache.generating_key:
++                return "Question found. Reply is generating."
+             return "Question found. Reply stopped." if block.stopped else "Question found. No answer seen yet."
+ 
+         identity = cache.identity
+@@ -569,22 +639,36 @@ def read_windows(windows, requests, results, stopped):
+             action, data = "scan", None
+ 
+         if action == "stop":
++            unwatch_stop()
+             return
+         if action == "attach":
++            unwatch_stop()
+             target = data
++            token = object()
++            try:
++                stop_subscription = reader.watch_stop_button(
++                    target[0], comtypes.COMObject, lambda token=token: requests.put(("reply_stopped", token))
++                )
++                stop_token = token
++            except capture_errors:
++                pass
+             action = "reset"
++        if action == "reply_stopped" and data is not stop_token:
++            continue
+         if action == "reset":
+             cache.clear()
+             viewport = previous = None
+         if target is None:
+             if action == "jump":
+                 results.put(("jump", "Attach to ChatGPT Desktop first."))
+-            next_scan = time.monotonic() + REFRESH_SECONDS
++            next_scan = time.monotonic() + PAUSED_REFRESH_SECONDS
+             continue
+ 
+         hwnd, pid = target
+         feedback = None
++        refresh_seconds = PAUSED_REFRESH_SECONDS
+         if windows.pid(hwnd) != pid:
++            unwatch_stop()
+             target = viewport = None
+             cache.clear()
+             status = "The target window closed. Attach again."
+@@ -593,11 +677,20 @@ def read_windows(windows, requests, results, stopped):
+             status = "Restore ChatGPT Desktop to resume scanning."
+         else:
+             try:
++                previous_identity = cache.identity
++                previous_generating = cache.generating_key
+                 elements = scan(hwnd)
++                if action == "reply_stopped":
++                    cache.mark_latest_stopped(previous_identity, previous_generating)
+                 if action == "jump":
+                     feedback = jump(hwnd, data, elements)
+-                total, loaded = len(cache.blocks), len(cache.loaded_answers)
++                total = sum(block.question is not None for block in cache.blocks.values())
++                loaded = sum(cache.blocks[key].question is not None for key in cache.loaded_answers)
+                 status = f"{total} Q&A blocks · {loaded} answers loaded" if total else "No Q&A blocks found yet."
++                refresh_seconds = IDLE_REFRESH_SECONDS
++                if cache.is_generating:
++                    status = f"Generating a reply… · {status}"
++                    refresh_seconds = GENERATING_REFRESH_SECONDS
+             except capture_errors as error:
+                 cache.unload()
+                 status = f"Couldn't read the current view ({type(error).__name__}). The outline is cached."
+@@ -608,7 +701,106 @@ def read_windows(windows, requests, results, stopped):
+         if snapshot != previous:
+             results.put(("outline", snapshot))
+             previous = snapshot
+-        next_scan = time.monotonic() + REFRESH_SECONDS
++        next_scan = time.monotonic() + refresh_seconds
++    unwatch_stop()
++
++
++def status_icon(root, scale, color, cross=False):
++    size = max(1, round(10 * scale))
++    image = tk.PhotoImage(master=root, width=size, height=size)
++    if cross:
++        stroke = max(1, round(2 * scale))
++        for row in range(size):
++            for start in (row, size - 1 - row):
++                left = max(0, start - stroke // 2)
++                right = min(size, left + stroke)
++                image.put(color, to=(left, row, right, row + 1))
++    else:
++        image.put(color, to=(0, 0, size, size))
++    return image
++
++
++class QuestionBadge:
++    """Draw the identifier separately because Tk 8.6 styles the whole row."""
++
++    def __init__(self, root, scale, text_font):
++        self.root = root
++        self.gap = max(1, round(4 * scale))
++        self.font_size = round(text_font.cget("size") * root.tk.call("tk", "scaling"))
++        self.text_font = text_font
++        self.images = {}
++        self.gdi = gdi = ctypes.WinDLL("gdi32", use_last_error=True)
++        signatures = (
++            ("CreateCompatibleDC", wintypes.HDC, (wintypes.HDC,)),
++            ("CreateDIBSection", wintypes.HBITMAP, (wintypes.HDC, ctypes.c_void_p,
++             wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD)),
++            ("CreateFontW", wintypes.HFONT, (ctypes.c_int,) * 5 + (wintypes.DWORD,) * 8
++             + (wintypes.LPCWSTR,)),
++            ("SelectObject", wintypes.HANDLE, (wintypes.HDC, wintypes.HANDLE)),
++            ("SetTextColor", wintypes.DWORD, (wintypes.HDC, wintypes.DWORD)),
++            ("SetBkMode", ctypes.c_int, (wintypes.HDC, ctypes.c_int)),
++            ("TextOutW", wintypes.BOOL, (wintypes.HDC, ctypes.c_int, ctypes.c_int,
++             wintypes.LPCWSTR, ctypes.c_int)),
++            ("GdiFlush", wintypes.BOOL, ()),
++            ("DeleteDC", wintypes.BOOL, (wintypes.HDC,)),
++            ("DeleteObject", wintypes.BOOL, (wintypes.HANDLE,)),
++        )
++        for name, result, arguments in signatures:
++            function = getattr(gdi, name)
++            function.restype = result
++            function.argtypes = arguments
++
++    def image(self, identifier, color, marker):
++        key = identifier, color, marker
++        if key not in self.images:
++            self.images[key] = self.draw(identifier, color, marker)
++        return self.images[key]
++
++    def draw(self, identifier, color, marker):
++        gdi = self.gdi
++        left = marker.width() + self.gap if marker else 0
++        width = left + self.text_font.measure(identifier) + self.gap
++        height = self.text_font.metrics("linespace") + 2
++        # A negative height stores scan lines from top to bottom.
++        header = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
++        pixels = ctypes.c_void_p()
++        dc = gdi.CreateCompatibleDC(None)
++        if not dc:
++            raise OSError("Could not create a device context for the question identifier.")
++        bitmap = text = None
++        try:
++            bitmap = gdi.CreateDIBSection(dc, header, 0, ctypes.byref(pixels), None, 0)
++            text = gdi.CreateFontW(-self.font_size, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0,
++                                   self.text_font.actual("family"))
++            if not bitmap or not text:
++                raise OSError("Could not allocate a bitmap or font for the question identifier.")
++            gdi.SelectObject(dc, bitmap)
++            gdi.SelectObject(dc, text)
++            ctypes.memset(pixels, 0, width * height * 4)
++            gdi.SetBkMode(dc, 1)  # Transparent
++            gdi.SetTextColor(dc, 0xFFFFFF)
++            if not gdi.TextOutW(dc, left, 1, identifier, len(identifier)) or not gdi.GdiFlush():
++                raise OSError("Could not draw the question identifier.")
++            mask = ctypes.string_at(pixels, width * height * 4)[::4]
++        finally:
++            gdi.DeleteDC(dc)
++            for handle in (text, bitmap):
++                if handle:
++                    gdi.DeleteObject(handle)
++        rgb = bytes(channel // 257 for channel in self.root.winfo_rgb(color))
++        scanlines = b"".join(b"\0" + b"".join(rgb + bytes([alpha]) for alpha in mask[start:start + width])
++                             for start in range(0, len(mask), width))
++
++        def chunk(kind, data):
++            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
++
++        png = (b"\x89PNG\r\n\x1a\n"
++               + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
++               + chunk(b"IDAT", zlib.compress(scanlines)) + chunk(b"IEND", b""))
++        image = tk.PhotoImage(master=self.root, data=png, format="png")
++        if marker:
++            image.tk.call(str(image), "copy", str(marker), "-to", 0, (height - marker.height()) // 2)
++        return image
+ 
+ 
+ class Outline:
+@@ -620,6 +812,7 @@ class Outline:
+         self.rows = {}
+         self.attaching = False
+         self.jumping = False
++        self.image_selection = ()
+ 
+         root.title("ChatGPT Desktop Outline")
+         scale = root.winfo_fpixels("1i") / 96
+@@ -646,7 +839,17 @@ class Outline:
+         content.grid(row=1, column=0, sticky="nsew")
+         self.tree = ttk.Treeview(content, show="tree", selectmode="browse")
+         self.tree.column("#0", minwidth=round(270 * scale), stretch=True)
+-        self.tree.tag_configure("cached", foreground="#5e6878")
++        self.cached_color = "#7b8593"
++        self.tree.tag_configure("cached", foreground=self.cached_color)
++        self.tree_style = style
++        self.question_font = font.nametofont("TkDefaultFont").copy()
++        self.question_font.configure(weight="bold")
++        self.question_badge = QuestionBadge(root, scale, self.question_font)
++        self.status_icons = {
++            "No answer seen": status_icon(root, scale, "#b42318", cross=True),
++            "Stopped": status_icon(root, scale, "#9a5800"),
++            "Generating…": status_icon(root, scale, "#175cd3"),
++        }
+         scrollbar = ttk.Scrollbar(content, orient="vertical", command=self.tree.yview)
+         self.tree.configure(yscrollcommand=scrollbar.set)
+         scrollbar.pack(side="right", fill="y")
+@@ -654,6 +857,7 @@ class Outline:
+         self.tree.bind("<Double-1>", self.double_click)
+         self.tree.bind("<ButtonRelease-1>", self.activate_cached)
+         self.tree.bind("<Return>", lambda _: self.jump_selected())
++        self.tree.bind("<<TreeviewSelect>>", self.update_badge_selection)
+ 
+         footer = ttk.Frame(root, padding=(10, 8, 10, 10))
+         footer.grid(row=2, column=0, sticky="ew")
+@@ -668,7 +872,7 @@ class Outline:
+ 
+         Thread(target=read_windows, args=(windows, self.requests, self.results, self.stopped),
+                daemon=True).start()
+-        root.after(100, self.poll)
++        root.after(50, self.poll)
+ 
+     def attach(self):
+         if self.jumping:
+@@ -708,27 +912,63 @@ class Outline:
+         expanded = {key for key in previous if self.tree.item(key, "open")}
+         selection = self.tree.selection()
+         scroll = self.tree.yview()[0]
+-        self.tree.delete(*self.tree.get_children())
+-        self.rows = {row[0]: row for row in rows}
+-        for key, parent, label, loaded, active in rows:
+-            if parent:
+-                opened = key not in previous or key in expanded
++        self.rows = {row.key: row for row in rows}
++        rebuild = (list(previous) != list(self.rows)
++                   or any(previous[row.key].parent != row.parent for row in rows))
++        if rebuild:
++            self.tree.delete(*self.tree.get_children())
++        for row in rows:
++            old_row = previous.get(row.key)
++            if not rebuild and row == old_row:
++                continue
++            if row.parent:
++                opened = old_row is None or row.key in expanded
+             else:
+-                was_loaded = key in previous and previous[key][3]
+-                was_active = key in previous and previous[key][4]
+-                opened = loaded and (active and (not was_active or not was_loaded)
+-                                     or key in expanded)
+-            self.tree.insert(parent, "end", iid=key, text=label,
+-                             tags=() if loaded else ("cached",), open=opened)
+-        if selection and selection[0] in self.rows:
++                became_active = row.active and (old_row is None or not old_row.active
++                                                or not old_row.available)
++                opened = row.available and (became_active or row.key in expanded)
++            label, image = self.row_display(row, row.key in selection)
++            options = dict(text=label, image=image,
++                           tags=() if row.available else ("cached",), open=opened)
++            if rebuild:
++                self.tree.insert(row.parent, "end", iid=row.key, **options)
++            else:
++                self.tree.item(row.key, **options)
++        if rebuild and selection and selection[0] in self.rows:
+             self.tree.selection_set(selection[0])
+             self.tree.focus(selection[0])
+-        self.tree.yview_moveto(scroll)
++        if rebuild:
++            self.tree.yview_moveto(scroll)
++
++    def row_display(self, row, selected):
++        marker = self.status_icons.get(row.status, "")
++        if not row.identifier:
++            return row.label, marker
++        color = self.cached_color if not row.available else self.tree_style.lookup(
++            "Treeview", "foreground", default="#202124"
++        )
++        if selected:
++            color = self.tree_style.lookup("Treeview", "foreground", ("selected",), color)
++        try:
++            return row.label, self.question_badge.image(row.identifier, color, marker)
++        except OSError:
++            return f"{row.identifier} · {row.label}", marker
++
++    def update_badge_selection(self, event):
++        selection = self.tree.selection()
++        for key in set(self.image_selection).symmetric_difference(selection):
++            row = self.rows.get(key)
++            if row and row.identifier:
++                label, image = self.row_display(row, key in selection)
++                self.tree.item(key, text=label, image=image)
++        self.image_selection = selection
+ 
+     def activate_cached(self, event):
++        if self.tree.identify_element(event.x, event.y).endswith("indicator"):
++            return
+         key = self.tree.identify_row(event.y)
+         row = self.rows.get(key)
+-        if row and not row[1] and not row[3]:
++        if row and not row.parent and not row.available:
+             self.tree.selection_set(key)
+             self.jump_selected()
+             return "break"
+@@ -746,6 +986,8 @@ class Outline:
+         selection = self.tree.selection()
+         if not selection or self.attaching or self.jumping:
+             return
++        if selection[0].endswith("/detail"):
++            selection = (selection[0].partition("/")[0],)
+         self.jumping = True
+         self.feedback.set("Jumping…")
+         self.requests.put(("jump", selection[0]))
+@@ -767,7 +1009,7 @@ class Outline:
+                 rows, status = data
+                 self.render(rows)
+                 self.status.set(status)
+-        self.root.after(100, self.poll)
++        self.root.after(50, self.poll)
+ 
+     def close(self):
+         self.stopped.set()
+diff --git a/outline_model.py b/outline_model.py
+index aa3c0f9..3ad8559 100644
+--- a/outline_model.py
++++ b/outline_model.py
+@@ -2,6 +2,7 @@
+ from collections import Counter, defaultdict
+ from dataclasses import dataclass, field, replace
+ import re
++from typing import NamedTuple
+ 
+ QUESTION_LABELS = {"you said", "你说", "你說", "您说"}
+ ANSWER_LABELS = {"chatgpt said", "chatgpt 说", "chatgpt 說"}
+@@ -14,6 +15,12 @@ READOUT = re.compile(
+     r"(?:%|[kmgt]i?b|bytes?|[kmgt]?hz|[µμunm]?s|rpm|[mµμ]?a|[mµμ]?v)?",
+     re.IGNORECASE,
+ )
++TURN_NUMBER = re.compile(r"conversation-turn-(\d+)$", re.IGNORECASE)
++
++
++def turn_number(anchor):
++    match = TURN_NUMBER.fullmatch(anchor.message) if anchor else None
++    return int(match[1]) if match else None
+ 
+ 
+ def normalized_label(name):
+@@ -189,6 +196,16 @@ class Block:
+         return None
+ 
+ 
++class OutlineRow(NamedTuple):
++    key: str
++    parent: str
++    label: str
++    available: bool
++    active: bool = False
++    status: str = ""
++    identifier: str = ""
++
++
+ class ConversationOutline:
+     def __init__(self):
+         self.next_key = 1
+@@ -198,31 +215,36 @@ class ConversationOutline:
+         self.identity = None
+         self.blocks = {}
+         self.order = []
+-        self.first_key = self.next_key
++        self.previous_scroll = None
+         self.unload()
+ 
+     def unload(self):
+         self.live = {}
+         self.loaded_answers = set()
+         self.active = None
++        self.is_generating = False
++        self.generating_key = None
+         for block in self.blocks.values():
+             block.sections.live.clear()
+ 
+-    def match(self, message):
++    def match(self, message, used, allow_title=False):
+         anchor = message.anchor
+         slot = "question" if message.role == "question" else "answer"
+         if anchor.message:
+             for block in self.blocks.values():
+                 previous = getattr(block, slot)
+-                if previous and previous.message == anchor.message:
++                if block.key not in used and previous and previous.message == anchor.message:
+                     return block
+         nearby = []
++        titles = []
+         for block in self.blocks.values():
+             previous = getattr(block, slot)
+-            if not previous or (anchor.message and previous.message):
++            if block.key in used or not previous or (anchor.message and previous.message):
+                 continue
+             if previous.runtime_id == anchor.runtime_id:
+                 return block
++            if allow_title and anchor.name and anchor.name == previous.name:
++                titles.append(block)
+             if slot == "question" and anchor.offset is not None and previous.offset is not None:
+                 distance = abs(previous.offset - anchor.offset)
+                 same_title = anchor.name and anchor.name == previous.name
+@@ -231,10 +253,12 @@ class ConversationOutline:
+                     nearby.append((distance, block))
+         if len(nearby) == 1:
+             return nearby[0][1]
++        if len(titles) == 1:
++            return titles[0]
+         if slot == "answer":
+             candidates = []
+             for block in self.blocks.values():
+-                if not block.answer or (anchor.message and block.answer.message):
++                if block.key in used or not block.answer or (anchor.message and block.answer.message):
+                     continue
+                 cached = block.sections.entries.values()
+                 if any(section.runtime_id == old.runtime_id or
+@@ -247,17 +271,39 @@ class ConversationOutline:
+                 return candidates[0]
+         return None
+ 
+-    def update(self, identity, messages, scroll=None):
++    def update(self, identity, messages, scroll=None, *, generating=False):
+         if self.identity != identity:
+             self.clear()
+         self.identity = identity
++        previous_generating = self.generating_key
+         self.unload()
++        unique = {}
++        for message in messages:
++            anchor = message.anchor
++            key = (message.role, anchor.message or anchor.runtime_id)
++            existing = unique.get(key)
++            if existing is None:
++                unique[key] = message
++            else:
++                known_sections = {section.runtime_id for section in existing.sections}
++                prefer_incoming = (anchor.name and not existing.anchor.name) or (
++                    anchor.offset is not None and existing.anchor.offset is None
++                )
++                unique[key] = replace(
++                    existing,
++                    anchor=anchor if prefer_incoming else existing.anchor,
++                    sections=existing.sections + [row for row in message.sections
++                                                  if row.runtime_id not in known_sections],
++                    stopped=existing.stopped or message.stopped,
++                )
++        messages = list(unique.values())
++        question_titles = Counter(message.anchor.name for message in messages if message.role == "question")
+ 
+         pairs = []
+         for message in messages:
+             if message.role == "question":
+                 pairs.append([message, None])
+-            elif pairs and pairs[-1][1] is None:
++            elif pairs and pairs[-1][1] is None and self.neighboring_turns(pairs[-1][0], message):
+                 pairs[-1][1] = message
+             else:
+                 pairs.append([None, message])
+@@ -266,8 +312,40 @@ class ConversationOutline:
+         used = set()
+         visible = []
+         for question, answer in pairs:
+-            by_question = self.match(question) if question else None
+-            by_answer = self.match(answer) if answer else None
++            by_question = self.match(question, used, question_titles[question.anchor.name] == 1) if question else None
++            by_answer = self.match(answer, used) if answer else None
++            if question is None and answer.stopped and by_answer is None:
++                # A stopped reply may be the first evidence of an answer after
++                # its question has scrolled out of the accessibility tree.
++                number = turn_number(answer.anchor)
++                if number is not None:
++                    by_answer = next((block for block in self.blocks.values()
++                                      if block.key not in used and block.answer is None
++                                      and turn_number(block.question) == number - 1), None)
++            if question and by_question is None and by_answer and by_answer.question:
++                # A known answer can follow a different question in a partial scan.
++                # Only attach a replacement question if it agrees with the cached one.
++                previous = by_answer.question
++                incoming = question.anchor
++                same_id = incoming.message and incoming.message == previous.message
++                conflicting_ids = incoming.message and previous.message and not same_id
++                same_title = incoming.name and incoming.name == previous.name
++                if not conflicting_ids and (same_id or same_title):
++                    by_question = by_answer
++                else:
++                    block = Block(str(self.next_key))
++                    self.next_key += 1
++                    self.blocks[block.key] = block
++                    matched.append(block.key)
++                    used.add(block.key)
++                    self.record(block, question, None, scroll, visible)
++                    question = None
++            if by_question and by_question.answer and answer and by_answer is None:
++                previous = by_question.answer
++                incoming = answer.anchor
++                if not (previous.message and incoming.message):
++                    if self.adjacent_answer(question, answer, previous):
++                        by_answer = by_question
+             if by_question and by_question.answer and answer and by_question is not by_answer:
+                 # An unloaded question can disappear between two mounted messages.
+                 # Never replace an established answer based on adjacency alone.
+@@ -303,25 +381,59 @@ class ConversationOutline:
+             matched.append(block.key)
+             self.record(block, question, answer, scroll, visible)
+ 
++        self.place_blocks(matched, scroll)
++        self.is_generating = generating
++        if generating:
++            self.generating_key = self.latest_question()
++            if self.generating_key is None and previous_generating in self.blocks:
++                self.generating_key = previous_generating
++        visible = [item for item in visible if self.blocks[item[1]].question]
++        if visible:
++            self.active = min(visible, key=lambda item: item[0])[1]
++        else:
++            self.active = next((key for key in matched if self.blocks[key].question), None)
++
++    @staticmethod
++    def neighboring_turns(question, answer):
++        question_number = turn_number(question.anchor)
++        answer_number = turn_number(answer.anchor)
++        return question_number is None or answer_number is None or answer_number == question_number + 1
++
++    @staticmethod
++    def adjacent_answer(question, answer, previous):
++        offset = answer.anchor.offset
++        if turn_number(question.anchor) is not None and turn_number(answer.anchor) is not None:
++            return True
++        return (offset is not None and previous.offset is not None
++                and abs(offset - previous.offset) <= 120)
++
++    def place_blocks(self, matched, scroll):
++        observed = set(matched)
++        known = iter(key for key in matched if key in self.order)
++        self.order = [next(known) if key in observed else key for key in self.order]
++        moving_up = scroll is not None and self.previous_scroll is not None and scroll < self.previous_scroll
++        if scroll is not None:
++            self.previous_scroll = scroll
+         for index, key in enumerate(matched):
+             if key in self.order:
+                 continue
+             next_key = next((item for item in matched[index + 1:] if item in self.order), None)
+-            if next_key:
+-                insertion = self.order.index(next_key)
+-            else:
+-                insertion = self.order.index(matched[index - 1]) + 1 if index else 0
+-                offset = self.blocks[key].offset
+-                while insertion < len(self.order):
+-                    other = self.blocks[self.order[insertion]].offset
+-                    if offset is not None and other is not None and other > offset:
+-                        break
+-                    insertion += 1
++            limit = self.order.index(next_key) if next_key else len(self.order)
++            insertion = self.order.index(matched[index - 1]) + 1 if index else 0
++            offset = self.blocks[key].offset
++            while insertion < limit:
++                other = self.blocks[self.order[insertion]].offset
++                if offset is not None and other is not None and other > offset:
++                    break
++                if not index and not next_key and moving_up and (offset is None or other is None):
++                    break
++                insertion += 1
+             self.order.insert(insertion, key)
+-        if visible:
+-            self.active = min(visible, key=lambda item: item[0])[1]
+-        elif matched:
+-            self.active = matched[0]
++        numbered = [key for key in self.order if turn_number(self.blocks[key].question) is not None]
++        if numbered:
++            numbered_keys = set(numbered)
++            ordered = iter(sorted(numbered, key=lambda key: turn_number(self.blocks[key].question)))
++            self.order = [next(ordered) if key in numbered_keys else key for key in self.order]
+ 
+     def record(self, block, question, answer, scroll, visible):
+         previous_answer = block.answer
+@@ -364,25 +476,49 @@ class ConversationOutline:
+             return block.sections.entries.get(section_key)
+         return block.question or block.answer
+ 
++    def mark_latest_stopped(self, previous_identity, previous_generating=None):
++        if previous_identity is None or self.identity != previous_identity:
++            return
++        key = self.latest_question() or previous_generating
++        if key in self.blocks:
++            self.blocks[key].stopped = True
++        self.is_generating = False
++        self.generating_key = None
++
++    def latest_question(self):
++        for key in reversed(self.order):
++            if self.blocks[key].question:
++                if key in self.live or key in self.loaded_answers:
++                    return key
++                break
++        return None
++
+     def rows(self):
+         rows = []
+-        for key in self.order:
++        questions = (key for key in self.order if self.blocks[key].question)
++        for number, key in enumerate(questions, 1):
+             block = self.blocks[key]
+-            name = block.question.name if block.question else ""
+-            loaded = key in self.loaded_answers or (block.answer is None and key in self.live)
+-            number = int(key) - self.first_key + 1
+-            label = f"Q{number}"
+-            if block.stopped:
+-                label += " · Stopped"
+-            elif block.answer is None:
+-                label += " · No answer seen"
+-            if name:
+-                label += f" · {name}"
+-            rows.append((key, "", label, loaded, key == self.active))
++            name = block.question.name or "Question text unavailable"
++            available = key in self.live or key in self.loaded_answers
++            status = "Stopped" if block.stopped else ""
++            if not status:
++                if key == self.generating_key:
++                    status = "Generating…"
++                elif block.answer is None:
++                    status = "No answer seen"
++            label = f"{status} · {name}" if status else name
++            rows.append(OutlineRow(key, "", label, available, key == self.active, status, f"Q{number}"))
+             section_rows = block.sections.rows()
++            if not section_rows:
++                detail = "No headings detected in this reply." if block.answer else "No answer detected yet."
++                if status == "Generating…":
++                    detail = "Headings will appear as they’re detected."
++                elif block.stopped:
++                    detail = "Stopped before any headings were detected."
++                rows.append(OutlineRow(f"{key}/detail", key, detail, available))
+             parents = dict(outline_parents(row[:4] for row in section_rows))
+             for section, level, name, _, loaded in section_rows:
+                 parent = parents[section]
+-                rows.append((f"{key}/{section}", f"{key}/{parent}" if parent else key,
+-                             f"H{level}  {name}", loaded, False))
++                rows.append(OutlineRow(f"{key}/{section}", f"{key}/{parent}" if parent else key,
++                                       f"H{level}  {name}", loaded))
+         return rows
+-- 
+2.55.0.windows.3
+
