@@ -21,10 +21,6 @@ class Question:
     context: str
     resolved: bool = False
 
-    @property
-    def identifier(self):
-        return f"Q{self.number}"
-
 
 @dataclass
 class Chapter:
@@ -40,10 +36,14 @@ class Chapter:
     def delete_open(self, number):
         self.questions = [item for item in self.questions if item.number != number or item.resolved]
 
+    def question_label(self, number):
+        position = next(index for index, item in enumerate(self.questions, 1) if item.number == number)
+        return f"Q{position}"
+
     def study_prompt(self):
         notes = {"chapter": self.name, "open_questions": [], "resolved_questions": []}
-        for item in self.questions:
-            note = {"id": item.identifier, "question": item.text}
+        for position, item in enumerate(self.questions, 1):
+            note = {"id": f"Q{position}", "question": item.text}
             if item.context:
                 note["context"] = item.context
             group = "resolved_questions" if item.resolved else "open_questions"

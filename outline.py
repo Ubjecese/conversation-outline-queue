@@ -19,7 +19,7 @@ from outline_model import (
     is_section, normalized_label, scroll_percent,
 )
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 
 # Windows UI Automation identifiers, defined in UIAutomationClient.h.
 HEADING_LEVEL_PROPERTY = 30173
@@ -854,6 +854,9 @@ class Outline:
             font.nametofont(name).configure(family="Segoe UI", size=10)
         style = ttk.Style(root)
         style.configure("Treeview", font="TkDefaultFont", rowheight=round(25 * scale))
+        self.question_font = font.nametofont("TkDefaultFont").copy()
+        self.question_font.configure(weight="bold")
+        self.question_badge = QuestionBadge(root, scale, self.question_font)
         root.protocol("WM_DELETE_WINDOW", self.close)
         pane = root
         if preview:
@@ -872,7 +875,7 @@ class Outline:
             pane = ttk.Frame(split)
             split.add(pane, minsize=self.preview_outline_min_width, width=self.queue_sash, stretch="always")
             try:
-                self.queue_panel = QueuePanel(split, preview_queue_path, self.show_queue)
+                self.queue_panel = QueuePanel(split, preview_queue_path, self.show_queue, self.question_badge)
             except (OSError, ValueError) as error:
                 self.queue_panel = ttk.Frame(split, padding=12)
                 ttk.Label(self.queue_panel, text=str(error), wraplength=round(310 * scale)).pack(anchor="w")
@@ -885,12 +888,12 @@ class Outline:
         toolbar.grid(row=0, column=0, sticky="ew")
         self.attach_button = ttk.Button(toolbar, text="Attach to window", command=self.attach)
         self.attach_button.pack(side="left")
-        if preview:
-            self.queue_toggle = ttk.Button(toolbar, text="Hide queue", command=self.toggle_queue)
-            self.queue_toggle.pack(side="left", padx=(5, 0))
         self.pin = tk.BooleanVar(value=True)
         ttk.Checkbutton(toolbar, text="Always on top", variable=self.pin,
                         command=lambda: root.attributes("-topmost", self.pin.get())).pack(side="right")
+        if preview:
+            self.queue_toggle = ttk.Button(toolbar, text="Hide queue", command=self.toggle_queue)
+            self.queue_toggle.pack(side="right", padx=(4, 7))
         root.attributes("-topmost", True)
 
         content = ttk.Frame(pane, padding=(10, 0, 10, 0))
@@ -900,9 +903,6 @@ class Outline:
         self.cached_color = "#7b8593"
         self.tree.tag_configure("cached", foreground=self.cached_color)
         self.tree_style = style
-        self.question_font = font.nametofont("TkDefaultFont").copy()
-        self.question_font.configure(weight="bold")
-        self.question_badge = QuestionBadge(root, scale, self.question_font)
         self.status_icons = {
             "No answer seen": status_icon(root, scale, "#b42318", cross=True),
             "Stopped": status_icon(root, scale, "#9a5800"),

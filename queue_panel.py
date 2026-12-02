@@ -7,16 +7,81 @@ from tkinter import font, messagebox, simpledialog, ttk
 from question_queue import QueueStore
 
 
+def resolved_icon(parent, size, gutter, checked):
+    image = tk.PhotoImage(master=parent, width=gutter, height=size)
+    stroke = max(1, round(size / 9))
+    image.put("#2463a4" if checked else "#737e8b", to=(1, 1, size - 1, size - 1))
+    if not checked:
+        image.put("#ffffff", to=(1 + stroke, 1 + stroke, size - 1 - stroke, size - 1 - stroke))
+    else:
+        # Draw the two segments of the checkmark at the current DPI.
+        left = round(size * .245)
+        pixels = [(x, round(min(size * .265 + x, size * 1.08 - x)))
+                  for x in range(left, size - left)]
+        top = min(y for _, y in pixels)
+        bottom = max(y for _, y in pixels) + stroke - 1
+        shift = round((size - 1 - top - bottom) / 2)
+        for x, y in pixels:
+            image.put("#ffffff", to=(x, y + shift, x + 1, y + shift + stroke))
+    return image
+
+
+class HoverHint:
+    def __init__(self, parent):
+        self.parent = parent
+        self.key = self.timer = self.window = None
+
+    def start(self, key, text, event):
+        if key != self.key:
+            self.clear()
+            self.key = key
+            self.timer = self.parent.after(1000, self.show, text, event.x_root, event.y_root)
+
+    def show(self, text, x, y):
+        self.timer = None
+        if not self.parent.winfo_ismapped():
+            self.clear()
+            return
+        self.window = tk.Toplevel(self.parent, takefocus=False)
+        self.window.overrideredirect(True)
+        self.window.attributes("-topmost", True)
+        label = tk.Label(self.window, text=text, background="#182230", foreground="#ffffff",
+                         padx=7, pady=4, font="TkDefaultFont")
+        label.pack()
+        width = label.winfo_reqwidth()
+        right_edge = self.parent.winfo_rootx() + self.parent.winfo_width()
+        left = x + 12 if x + 12 + width <= right_edge else x - 10 - width
+        self.window.geometry(f"{left:+d}{y + 18:+d}")
+
+    def clear(self):
+        if self.timer is not None:
+            self.parent.after_cancel(self.timer)
+        if self.window is not None:
+            self.window.destroy()
+        self.key = self.timer = self.window = None
+
+
 class QueuePanel(ttk.Frame):
-    def __init__(self, parent, path, show_panel):
+    def __init__(self, parent, path, show_panel, question_badge):
         super().__init__(parent, padding=(12, 10, 12, 10))
         self.show_panel = show_panel
+        self.question_badge = question_badge
+        self.hint = HoverHint(self)
+        self.row_labels = {}
+        self.badge_selection = ()
         self.columnconfigure(0, weight=1)
         self.rowconfigure(6, weight=1)
         self.chapter_name = tk.StringVar()
-        self.show_resolved = tk.BooleanVar()
+        self.hide_resolved = tk.BooleanVar(value=False)
         self.feedback = tk.StringVar()
-        self.editing = None
+        self.form_target = 0
+        self.next_draft = -1
+        self.drafts = {}
+        self.hovered_row = ""
+        self.hovered_move = None
+        self.pressed_move = None
+        self.drag_origin = None
+        self.drop_row = ""
         self.store = QueueStore(path)
 
         ttk.Label(self, text="Question Queue", font=("Segoe UI", 13, "bold")).grid(
@@ -48,39 +113,72 @@ class QueuePanel(ttk.Frame):
         capture_actions.grid(row=3, column=0, sticky="ew")
         self.save_button = ttk.Button(capture_actions, text="Add question", command=self.save_question)
         self.save_button.pack(side="left")
-        self.cancel_button = ttk.Button(capture_actions, text="Cancel edit", command=self.reset_form)
+        ttk.Button(capture_actions, text="New question", command=self.new_question).pack(side="left", padx=5)
+        self.draft_picker = ttk.Menubutton(capture_actions, text="New drafts")
+        self.draft_menu = tk.Menu(self.draft_picker, tearoff=False)
+        self.draft_picker.configure(menu=self.draft_menu)
+        self.draft_picker.pack(side="left")
+        self.draft_picker.state(["disabled"])
 
         list_header = ttk.Frame(self)
         list_header.grid(row=5, column=0, sticky="ew", pady=(10, 4))
         self.list_title = ttk.Label(list_header)
         self.list_title.pack(side="left")
-        ttk.Checkbutton(list_header, text="Show resolved", variable=self.show_resolved,
+        ttk.Checkbutton(list_header, text="Hide resolved", variable=self.hide_resolved,
                         command=self.refresh).pack(side="right")
         listing = ttk.Frame(self)
         listing.grid(row=6, column=0, sticky="nsew")
-        self.questions = ttk.Treeview(listing, show="tree", selectmode="browse", height=4)
+        self.tree_style = ttk.Style(self)
+        item_layout = self.tree_style.layout("Treeview.Item")
+        for _, options in item_layout:
+            options["children"] = [child for child in options.get("children", ())
+                                   if not child[0].endswith(".indicator")]
+        self.tree_style.layout("Queue.Treeview.Item", item_layout)
+        self.questions = ttk.Treeview(listing, columns=("moves",), show="tree", style="Queue.Treeview",
+                                      selectmode="browse", height=4)
         self.questions.column("#0", width=230, stretch=True)
+        self.move_width = round(self.winfo_fpixels("0.32i"))
+        self.drag_threshold = max(4, round(self.winfo_fpixels("0.05i")))
+        self.questions.column("moves", width=self.move_width, minwidth=self.move_width, stretch=False)
+        icon_size = max(10, round(self.winfo_fpixels("0.17i")))
+        gutter = round(self.winfo_fpixels("0.25i"))
+        self.checkbox_hit_width = icon_size + round(self.winfo_fpixels("0.05i"))
+        self.resolved_icons = {state: resolved_icon(self, icon_size, gutter, state) for state in (False, True)}
+        # A shared overlay aligns the chevrons and gives each one its own hover style.
+        self.move_controls = tk.Canvas(self.questions, borderwidth=0, highlightthickness=0)
+        self.move_controls.bind("<Motion>", self.hover_move)
+        self.move_controls.bind("<Leave>", self.leave_questions)
+        self.move_controls.bind("<ButtonPress-1>", self.press_move)
+        self.move_controls.bind("<ButtonRelease-1>", self.release_move)
         self.resolved_font = font.nametofont("TkDefaultFont").copy()
         self.resolved_font.configure(overstrike=True)
-        self.questions.tag_configure("resolved", font=self.resolved_font, foreground="#7b8593")
-        scroll = ttk.Scrollbar(listing, orient="vertical", command=self.questions.yview)
-        self.questions.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
+        self.resolved_color = "#7b8593"
+        self.questions.tag_configure("resolved", font=self.resolved_font, foreground=self.resolved_color)
+        self.questions.tag_configure("drop", background="#dcecff")
+        self.question_scrollbar = ttk.Scrollbar(listing, orient="vertical", command=self.questions.yview)
+        self.questions.configure(yscrollcommand=self.queue_scrolled)
+        self.question_scrollbar.pack(side="right", fill="y")
         self.questions.pack(side="left", fill="both", expand=True)
         self.questions.bind("<<TreeviewSelect>>", self.update_actions)
-        self.questions.bind("<Double-Button-1>", self.edit_question)
+        self.questions.bind("<Motion>", self.hover_question)
+        self.questions.bind("<Leave>", self.leave_questions)
+        self.questions.bind("<Configure>", lambda _: self.set_hover(""))
+        self.questions.bind("<Unmap>", lambda _: self.set_hover(""))
+        self.questions.bind("<ButtonPress-1>", self.press_question)
+        self.questions.bind("<B1-Motion>", self.drag_question)
+        self.questions.bind("<ButtonRelease-1>", self.release_question)
+        self.questions.bind("<Double-Button-1>", self.double_click_question)
         self.questions.bind("<Return>", self.edit_question)
+        self.questions.bind("<space>", self.toggle_resolved)
+        self.questions.bind("<Control-Up>", lambda _: self.move(-1))
+        self.questions.bind("<Control-Down>", lambda _: self.move(1))
         self.questions.bind("<Control-Shift-Return>", self.copy_prompt)
 
         review = ttk.Frame(self)
         review.grid(row=7, column=0, sticky="ew", pady=(5, 8))
         self.edit_button = ttk.Button(review, text="Edit", width=6, command=self.edit_question)
-        self.resolve_button = ttk.Button(review, text="Resolve", width=9, command=self.toggle_resolved)
-        self.up_button = ttk.Button(review, text="Move up", width=8, command=lambda: self.move(-1))
-        self.down_button = ttk.Button(review, text="Move down", width=10, command=lambda: self.move(1))
         self.delete_button = ttk.Button(review, text="Delete", width=6, command=self.delete_question)
-        for button in (self.edit_button, self.resolve_button, self.up_button,
-                       self.down_button, self.delete_button):
+        for button in (self.edit_button, self.delete_button):
             button.pack(side="left", padx=(0, 3))
 
         prompt_actions = ttk.Frame(self)
@@ -111,21 +209,45 @@ class QueuePanel(ttk.Frame):
         self.chapter_picker.configure(values=[item.name for item in chapters])
         self.chapter_picker.current(chapters.index(chapter))
         old_selection = self.questions.selection()
+        self.set_hover("")
         self.questions.delete(*self.questions.get_children())
+        self.row_labels.clear()
+        self.drop_row = ""
+        self.drag_origin = None
         count = sum(not item.resolved for item in chapter.questions)
         self.list_title.configure(text=f"{count} open")
-        for item in self.visible_questions(chapter):
-            prefix = f"{item.identifier} · Resolved" if item.resolved else item.identifier
-            preview = " ".join(item.text.split())
-            self.questions.insert("", "end", iid=str(item.number), text=f"{prefix} · {preview}",
-                                  tags=("resolved",) if item.resolved else ())
         key = str(selection) if selection is not None else next(iter(old_selection), "")
+        for position, item in enumerate(chapter.questions, 1):
+            if item.resolved and self.hide_resolved.get():
+                continue
+            preview = " ".join(item.text.split())
+            row = str(item.number)
+            label = f"Resolved · {preview}" if item.resolved else preview
+            self.row_labels[row] = f"Q{position}", item.resolved, label
+            text, image = self.row_display(row, row == key)
+            self.questions.insert("", "end", iid=row, text=text, image=image,
+                                  tags=("resolved",) if item.resolved else ())
         if self.questions.exists(key) and key:
             self.questions.selection_set(key)
+            self.questions.focus(key)
             self.questions.see(key)
         for button in (self.preview_button, self.copy_button):
             button.state(["!disabled" if count else "disabled"])
         self.update_actions()
+
+    def row_display(self, row, selected):
+        identifier, resolved, label = self.row_labels[row]
+        if selected:
+            color = self.tree_style.lookup("Queue.Treeview", "foreground", ("selected",), default="#ffffff")
+        elif resolved:
+            color = self.resolved_color
+        else:
+            color = self.tree_style.lookup("Queue.Treeview", "foreground", default="#182230")
+        marker = self.resolved_icons[resolved]
+        try:
+            return label, self.question_badge.image(identifier, color, marker)
+        except OSError:
+            return f"{identifier} · {label}", marker
 
     def change(self, edit, selection=None):
         candidate = deepcopy(self.store.queue)
@@ -142,15 +264,11 @@ class QueuePanel(ttk.Frame):
         return True
 
     def select_chapter(self, _event):
-        if self.editing is not None:
-            self.feedback.set("Save or cancel the current edit before switching chapters.")
-            self.refresh()
-            return
         index = self.chapter_picker.current()
-        if index >= 0:
-            self.change(lambda queue, _: setattr(queue, "active_id", queue.chapters[index].id))
-            self.questions.selection_remove(*self.questions.selection())
-            self.update_actions()
+        if index >= 0 and self.store.queue.chapters[index].id != self.chapter.id:
+            self.remember_form()
+            if self.change(lambda queue, _: setattr(queue, "active_id", queue.chapters[index].id), ""):
+                self.load_new_form()
 
     def chapter_name_dialog(self, title, initial=""):
         name = simpledialog.askstring(title, "Chapter name", initialvalue=initial, parent=self)
@@ -164,12 +282,11 @@ class QueuePanel(ttk.Frame):
         return None
 
     def create_chapter(self):
-        if self.editing is not None:
-            self.feedback.set("Save or cancel the current edit before creating a chapter.")
-            return
         name = self.chapter_name_dialog("New chapter")
-        if name and self.change(lambda queue, _: queue.create(name)):
-            self.question_text.focus_set()
+        if name:
+            self.remember_form()
+            if self.change(lambda queue, _: queue.create(name), ""):
+                self.load_new_form()
 
     def rename_chapter(self):
         name = self.chapter_name_dialog("Rename chapter", self.chapter.name)
@@ -180,20 +297,20 @@ class QueuePanel(ttk.Frame):
         selection = self.questions.selection()
         return int(selection[0]) if selection else None
 
-    def visible_questions(self, chapter):
-        return [item for item in chapter.questions if self.show_resolved.get() or not item.resolved]
-
     def update_actions(self, _event=None):
         number = self.selected_number()
-        visible = self.visible_questions(self.chapter)
-        index = next((i for i, item in enumerate(visible) if item.number == number), -1)
-        item = visible[index] if index >= 0 else None
-        self.resolve_button.configure(text="Reopen" if item and item.resolved else "Resolve")
-        for button, enabled in ((self.edit_button, item), (self.resolve_button, item),
-                                (self.delete_button, item is not None and not item.resolved),
-                                (self.up_button, index > 0),
-                                (self.down_button, 0 <= index < len(visible) - 1)):
+        item = next((item for item in self.chapter.questions if item.number == number), None)
+        for button, enabled in ((self.edit_button, item),
+                                (self.delete_button, item is not None and not item.resolved)):
             button.state(["!disabled" if enabled else "disabled"])
+        selection = self.questions.selection()
+        for row in set(self.badge_selection).symmetric_difference(selection):
+            if row in self.row_labels:
+                label, image = self.row_display(row, row in selection)
+                self.questions.item(row, text=label, image=image)
+        self.badge_selection = selection
+        if self.hovered_row:
+            self.draw_moves()
 
     def save_question(self, _event=None):
         text = self.question_text.get("1.0", "end-1c").strip()
@@ -215,37 +332,74 @@ class QueuePanel(ttk.Frame):
                 item.text, item.context = text, context
 
         if self.change(save, number):
-            self.reset_form()
-            self.feedback.set(f"Saved Q{number} in {self.chapter.name}.")
+            self.drafts.pop((self.chapter.id, self.form_target), None)
+            self.load_new_form()
+            self.feedback.set(f"Saved {self.chapter.question_label(number)} in {self.chapter.name}.")
         return "break"
 
-    def reset_form(self):
-        self.editing = None
-        for field in (self.question_text, self.context_text):
+    @property
+    def editing(self):
+        return self.form_target if self.form_target > 0 else None
+
+    def saved_fields(self, target):
+        if target <= 0:
+            return "", ""
+        item = next(item for item in self.chapter.questions if item.number == target)
+        return item.text, item.context
+
+    def remember_form(self):
+        values = (self.question_text.get("1.0", "end-1c"), self.context_text.get("1.0", "end-1c"))
+        key = self.chapter.id, self.form_target
+        if values == self.saved_fields(self.form_target):
+            self.drafts.pop(key, None)
+        else:
+            self.drafts[key] = values
+
+    def load_form(self, target):
+        self.form_target = target
+        values = self.drafts.get((self.chapter.id, target))
+        if values is None:
+            values = self.saved_fields(target)
+        for field, content in zip((self.question_text, self.context_text), values):
             field.delete("1.0", "end")
+            field.insert("1.0", content)
             field.edit_reset()
-        self.save_button.configure(text="Add question")
-        self.cancel_button.pack_forget()
+        label = f"Save {self.chapter.question_label(target)}" if self.editing is not None else "Add question"
+        self.save_button.configure(text=label)
+        self.update_drafts_menu()
         self.feedback.set("")
         self.question_text.focus_set()
 
+    def load_new_form(self):
+        self.load_form(self.next_draft)
+        self.next_draft -= 1
+
+    def new_question(self):
+        self.remember_form()
+        self.load_new_form()
+
+    def switch_form(self, target):
+        if target != self.form_target:
+            self.remember_form()
+            self.load_form(target)
+
+    def update_drafts_menu(self):
+        self.draft_menu.delete(0, "end")
+        for (chapter_id, target), (text, context) in reversed(self.drafts.items()):
+            if chapter_id == self.chapter.id and target <= 0 and target != self.form_target:
+                preview = " ".join((text.strip() or context).split())
+                label = preview[:50] + ("…" if len(preview) > 50 else "")
+                self.draft_menu.add_command(label=label or "Untitled draft",
+                                            command=lambda target=target: self.switch_form(target))
+        self.draft_picker.state(["disabled" if self.draft_menu.index("end") is None else "!disabled"])
+
     def edit_question(self, _event=None):
         number = self.selected_number()
-        if number is None or number == self.editing:
-            return "break"
-        if any(field.get("1.0", "end-1c").strip() for field in (self.question_text, self.context_text)):
-            self.feedback.set("Save or clear the current form before editing another question.")
-            return "break"
-        item = next(item for item in self.chapter.questions if item.number == number)
-        self.reset_form()
-        self.editing = number
-        self.question_text.insert("1.0", item.text)
-        self.context_text.insert("1.0", item.context)
-        self.save_button.configure(text=f"Save Q{number}")
-        self.cancel_button.pack(side="left", padx=(5, 0))
+        if number is not None:
+            self.switch_form(number)
         return "break"
 
-    def toggle_resolved(self):
+    def toggle_resolved(self, _event=None):
         number = self.selected_number()
 
         def toggle(_, chapter):
@@ -254,31 +408,225 @@ class QueuePanel(ttk.Frame):
 
         if number is not None:
             self.change(toggle, number)
+        return "break"
+
+    def set_hover(self, row):
+        if not row or row != self.hovered_row:
+            self.hint.clear()
+        if row == self.hovered_row:
+            return
+        self.hovered_row = row
+        self.hovered_move = self.pressed_move = None
+        bounds = self.questions.bbox(row, "moves") if row else ()
+        if not bounds:
+            self.move_controls.place_forget()
+            return
+        x, y, width, height = bounds
+        self.move_controls.place(x=x, y=y, width=width, height=height)
+        self.draw_moves()
+
+    def queue_scrolled(self, first, last):
+        self.question_scrollbar.set(first, last)
+        self.set_hover("")
+
+    def move_target(self, row, direction):
+        rows = self.questions.get_children()
+        target = self.questions.index(row) + direction
+        return rows[target] if 0 <= target < len(rows) else ""
+
+    def move_slots(self):
+        return tuple(direction for direction in (-1, 1) if self.move_target(self.hovered_row, direction))
+
+    def draw_moves(self):
+        bounds = self.questions.bbox(self.hovered_row, "moves")
+        if not bounds:
+            self.set_hover("")
+            return
+        controls = self.move_controls
+        selected = self.hovered_row in self.questions.selection()
+        state = ("selected",) if selected else ()
+        fallback = "#dcecff" if selected else "#ffffff"
+        background = self.tree_style.lookup("Treeview", "background", state, default=fallback)
+        controls.configure(background=background, cursor="hand2" if self.hovered_move else "")
+        controls.delete("all")
+        _, _, width, height = bounds
+        directions = self.move_slots()
+        slot_height = height / max(1, len(directions))
+        center = width // 2
+        span = max(3, round(width * .19))
+        rise = max(1, round(height * .075))
+        stroke = max(1, round(width * .0625))
+        for cell, direction in enumerate(directions):
+            top = round(cell * slot_height)
+            bottom = round((cell + 1) * slot_height)
+            middle = (top + bottom) // 2
+            active = direction == self.hovered_move
+            controls.create_rectangle(2, top + 1, width - 2, bottom - 1,
+                                      fill="#dcecff" if active else "#f2f5f8", outline="")
+            controls.create_line(center - span, middle - direction * rise, center, middle + direction * rise,
+                                 center + span, middle - direction * rise, joinstyle="round", capstyle="round",
+                                 fill="#182230" if active else "#647284",
+                                 width=stroke)
+
+    def move_at(self, event):
+        controls = self.move_controls
+        if (self.hovered_row and 0 <= event.x < controls.winfo_width()
+                and 0 <= event.y < controls.winfo_height()):
+            directions = self.move_slots()
+            if directions:
+                lower = len(directions) == 2 and event.y >= round(controls.winfo_height() / 2)
+                return directions[int(lower)]
+        return None
+
+    def hover_move(self, event):
+        direction = self.move_at(event)
+        if direction != self.hovered_move:
+            self.hovered_move = direction
+            self.draw_moves()
+        if direction is None:
+            self.hint.clear()
+        else:
+            self.hint.start((self.hovered_row, direction), "Move up" if direction == -1 else "Move down", event)
+
+    def press_move(self, event):
+        self.hint.clear()
+        self.pressed_move = self.move_at(event)
+
+    def release_move(self, event):
+        direction = self.move_at(event)
+        if direction is not None and direction == self.pressed_move:
+            row = self.hovered_row
+            y = self.move_controls.winfo_y() + event.y
+            self.questions.focus_set()
+            self.reorder(row, self.move_target(row, direction))
+            self.set_hover(self.questions.identify_row(y))
+            if self.hovered_row:
+                self.hover_move(event)
+        self.pressed_move = None
+
+    def leave_questions(self, event):
+        self.hint.clear()
+        x = event.x_root - self.questions.winfo_rootx()
+        y = event.y_root - self.questions.winfo_rooty()
+        if not 0 <= x < self.questions.winfo_width() or self.questions.identify_row(y) != self.hovered_row:
+            self.set_hover("")
+        elif event.widget is self.move_controls and self.hovered_move is not None:
+            self.hovered_move = None
+            self.draw_moves()
+
+    def hover_question(self, event):
+        row = self.questions.identify_row(event.y)
+        self.set_hover(row)
+        if row and self.over_checkbox(event, row):
+            resolved = self.row_labels[row][1]
+            self.hint.start((row, "resolved"), "Reopen" if resolved else "Resolve", event)
+        else:
+            self.hint.clear()
+
+    def over_checkbox(self, event, row):
+        bounds = self.questions.bbox(row, "#0") if row else ()
+        return bool(bounds and 0 <= event.x - bounds[0] < self.checkbox_hit_width)
+
+    def press_question(self, event):
+        self.hint.clear()
+        row = self.questions.identify_row(event.y)
+        if self.over_checkbox(event, row):
+            self.questions.focus_set()
+            self.questions.focus(row)
+            self.questions.selection_set(row)
+            return self.toggle_resolved()
+        self.drag_origin = (row, event.x, event.y) if row else None
+
+    def double_click_question(self, event):
+        row = self.questions.identify_row(event.y)
+        if self.over_checkbox(event, row):
+            return "break"
+        if row:
+            self.questions.selection_set(row)
+            self.switch_form(int(row))
+            return "break"
+
+    def set_drop_row(self, row):
+        if row == self.drop_row:
+            return
+        for key, add in ((self.drop_row, False), (row, True)):
+            if key:
+                tags = tuple(tag for tag in self.questions.item(key, "tags") if tag != "drop")
+                self.questions.item(key, tags=tags + ("drop",) if add else tags)
+        self.drop_row = row
+
+    def drag_question(self, event):
+        if self.drag_origin is None:
+            return
+        source, x, y = self.drag_origin
+        if not self.drop_row and max(abs(x - event.x), abs(y - event.y)) < self.drag_threshold:
+            return
+        self.set_hover("")
+        height = self.questions.winfo_height()
+        if 0 <= event.x < self.questions.winfo_width():
+            if event.y < 12:
+                self.questions.yview_scroll(-1, "units")
+            elif event.y >= height - 12:
+                self.questions.yview_scroll(1, "units")
+            target = self.questions.identify_row(max(0, min(event.y, height - 2)))
+        else:
+            target = ""
+        self.set_drop_row(target if target != source else "")
+        return "break"
+
+    def release_question(self, event):
+        origin, target = self.drag_origin, self.drop_row
+        self.drag_origin = None
+        self.set_drop_row("")
+        if origin is not None and target and 0 <= event.x < self.questions.winfo_width():
+            self.reorder(origin[0], target)
+            self.hover_question(event)
+            return "break"
 
     def move(self, direction):
-        number = self.selected_number()
+        selection = self.questions.selection()
+        if selection:
+            target = self.move_target(selection[0], direction)
+            if target:
+                self.reorder(selection[0], target)
+        return "break"
 
-        def reorder(_, chapter):
-            visible = self.visible_questions(chapter)
-            index = next(i for i, item in enumerate(visible) if item.number == number)
-            target = index + direction
-            if 0 <= target < len(visible):
-                first = chapter.questions.index(visible[index])
-                second = chapter.questions.index(visible[target])
-                chapter.questions[first], chapter.questions[second] = chapter.questions[second], chapter.questions[first]
+    def reorder(self, source, target):
+        numbers = [int(key) for key in self.questions.get_children()]
+        start, end = numbers.index(int(source)), numbers.index(int(target))
+        if start == end:
+            return
+        visible_numbers = set(numbers)
 
-        if number is not None:
-            self.change(reorder, number)
+        def apply_order(_, chapter):
+            positions = [i for i, item in enumerate(chapter.questions) if item.number in visible_numbers]
+            visible = [chapter.questions[i] for i in positions]
+            visible.insert(end, visible.pop(start))
+            for position, item in zip(positions, visible):
+                chapter.questions[position] = item
+
+        if self.change(apply_order, int(source)) and self.editing is not None:
+            self.save_button.configure(text=f"Save {self.chapter.question_label(self.editing)}")
 
     def delete_question(self):
         number = self.selected_number()
         item = next((item for item in self.chapter.questions if item.number == number), None)
         if item is None or item.resolved:
             return
-        if not messagebox.askyesno("Delete question", f"Delete {item.identifier}?", parent=self):
+        if not messagebox.askyesno("Delete question", f"Delete {self.chapter.question_label(number)}?", parent=self):
             return
-        if self.change(lambda _, chapter: chapter.delete_open(number)) and self.editing == number:
-            self.reset_form()
+        if self.editing == number:
+            self.remember_form()
+        if self.change(lambda _, chapter: chapter.delete_open(number)):
+            draft = self.drafts.pop((self.chapter.id, number), None)
+            if draft is not None:
+                self.drafts[self.chapter.id, self.next_draft] = draft
+                self.next_draft -= 1
+                self.update_drafts_menu()
+            if self.editing == number:
+                self.load_new_form()
+            elif self.editing is not None:
+                self.save_button.configure(text=f"Save {self.chapter.question_label(self.editing)}")
 
     def focus_capture(self, _event=None):
         self.show_panel()

@@ -31,9 +31,12 @@ Double-click Launch Outline.cmd (uses pyw.exe without keeping a console window o
 
 * Run `Launch Queue Preview.cmd` to open the outline and queue side by side (works before or after attaching).
 
-* Toggle the pane with **Hide queue / Show queue**, or press `Alt+Shift+Q` to focus the question field.
+* Toggle the pane with **Hide queue / Show queue** in the top toolbar, or press `Alt+Shift+Q` to focus the question field.
 
-* Manage questions by chapter: add with Add question(`Ctrl+Enter`), edit/reorder/resolve in the list, toggle Show resolved, and copy study prompts with **Preview prompt** or **Copy study prompt** (`Ctrl+Shift+Enter`).
+* Add questions with **Add question** (`Ctrl+Enter`). Click a row's checkbox or press `Space` on a selected row to resolve or reopen it. Resolved questions are visible by default. Check **Hide resolved** to see only open ones.
+* Double-click a saved question to edit it. **New question** opens a blank form. Reopen an edited row or use **New drafts** to resume drafts from this session. Only saved content appears in the study prompt.
+* Hover over a question to reveal its move arrows, or drag it onto another row. Pause over a checkbox or arrow for one second to see its action. Use `Ctrl+Up` or `Ctrl+Down` with a row selected to move it by keyboard. Question numbers follow the saved chapter order.
+* Use **Preview prompt** or **Copy study prompt** (`Ctrl+Shift+Enter`) for the active chapter.
 
 ## Notes & Limitations
 

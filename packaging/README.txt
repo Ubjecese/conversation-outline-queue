@@ -13,14 +13,21 @@ Question Queue
 
 The queue works before attaching to a chat. Choose a chapter, enter a
 question and optional reading context, and click Add question or press
-Ctrl+Enter. Resolve a question when you finish it. Turn on Show resolved
-to view resolved questions or reopen one.
+Ctrl+Enter. Click a row's checkbox or press Space on a selected row to
+resolve or reopen it. Check Hide resolved to see only open questions.
+Double-click a saved question to edit it. New question opens a blank
+form, and New drafts lets you resume an unsaved new question from this
+session. Reopen a saved row to continue its unsaved edit.
+Hover for move arrows, drag a row to a new
+position, or move the selected row with Ctrl+Up or Ctrl+Down. Question
+numbers follow the saved chapter order.
 
 Preview prompt shows the prompt for the active chapter. Copy study prompt
 or Ctrl+Shift+Enter copies it. Paste and send it in ChatGPT when ready.
 Resolved questions are included separately as background.
 
-Use Hide queue to fold the queue away. Show queue or Alt+Shift+Q reopens
+Use Hide queue in the top toolbar to fold the queue away.
+Show queue or Alt+Shift+Q reopens
 it. Alt+Shift+Q works inside the app if Windows cannot reserve it globally.
 Create a shortcut to the EXE with the --outline-only argument to start in
 standalone outline mode.
